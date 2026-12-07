@@ -1,0 +1,75 @@
+# Terraform: fmt/validate/plan on PRs and main. Apply gated + disabled until remote state & service connection exist.
+trigger:
+  branches: { include: [main] }
+  paths: { include: [terraform/*, cloud-init/*] }
+pr:
+  branches: { include: [main] }
+  paths: { include: [terraform/*, cloud-init/*] }
+
+variables:
+  - name: enableAzure        # flip to 'true' once service connection 'example-failover-sc' exists
+    value: 'false'
+  - name: enableApply        # flip to 'true' once the azurerm remote backend is configured
+    value: 'false'
+
+pool: { vmImage: ubuntu-latest }
+
+stages:
+  - stage: Validate
+    jobs:
+      - job: validate
+        steps:
+          - script: |
+              set -e
+              cd terraform
+              terraform fmt -check -recursive
+              terraform init -backend=false -input=false
+              terraform validate
+            displayName: fmt + validate (no backend, no Azure access)
+  - stage: Plan
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables.enableAzure, 'true'))
+    jobs:
+      - job: plan
+        steps:
+          - task: AzureCLI@2
+            displayName: terraform plan
+            inputs:
+              azureSubscription: example-failover-sc
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -e
+                export ARM_CLIENT_ID=$servicePrincipalId ARM_TENANT_ID=$tenantId ARM_USE_OIDC=true ARM_OIDC_TOKEN=$idToken
+                cd terraform
+                terraform init -input=false
+                terraform plan -input=false -out=tfplan -var "subscription_id=$(SUBSCRIPTION_ID)" -var "admin_ssh_public_key=$(ADMIN_SSH_PUBLIC_KEY)"
+          - publish: terraform/tfplan
+            artifact: tfplan
+  - stage: Apply
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables.enableApply, 'true'))
+    jobs:
+      - deployment: apply
+        environment: example-failover-prod   # approval check: repo owner
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - download: current
+                  artifact: tfplan
+                - task: AzureCLI@2
+                  displayName: terraform apply (approved plan)
+                  inputs:
+                    azureSubscription: example-failover-sc
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -e
+                      export ARM_CLIENT_ID=$servicePrincipalId ARM_TENANT_ID=$tenantId ARM_USE_OIDC=true ARM_OIDC_TOKEN=$idToken
+                      cd terraform
+                      terraform init -input=false
+                      terraform apply -input=false $(Pipeline.Workspace)/tfplan/tfplan

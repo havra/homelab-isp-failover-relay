@@ -1,0 +1,60 @@
+# Bicep: build always; what-if when Azure is enabled; deploy gated + disabled.
+trigger:
+  branches: { include: [main] }
+  paths: { include: [bicep/*, cloud-init/*] }
+pr:
+  branches: { include: [main] }
+  paths: { include: [bicep/*, cloud-init/*] }
+
+variables:
+  - name: enableAzure
+    value: 'false'
+  - name: enableDeploy
+    value: 'false'
+  - name: resourceGroup
+    value: example-failover-rg
+
+pool: { vmImage: ubuntu-latest }
+
+stages:
+  - stage: Build
+    jobs:
+      - job: build
+        steps:
+          - script: |
+              set -e
+              az bicep install
+              az bicep build --file bicep/main.bicep --stdout > /dev/null
+              az bicep build-params --file bicep/main.bicepparam --stdout > /dev/null
+            displayName: bicep build (no Azure access)
+  - stage: WhatIf
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables.enableAzure, 'true'))
+    jobs:
+      - job: whatif
+        steps:
+          - task: AzureCLI@2
+            inputs:
+              azureSubscription: example-failover-sc
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az deployment group what-if -g $(resourceGroup) -f bicep/main.bicep -p bicep/main.bicepparam -p adminSshPublicKey="$(ADMIN_SSH_PUBLIC_KEY)"
+  - stage: Deploy
+    dependsOn: WhatIf
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables.enableDeploy, 'true'))
+    jobs:
+      - deployment: deploy
+        environment: example-failover-prod   # approval check: repo owner
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: example-failover-sc
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az deployment group create -g $(resourceGroup) -f bicep/main.bicep -p bicep/main.bicepparam -p adminSshPublicKey="$(ADMIN_SSH_PUBLIC_KEY)"
